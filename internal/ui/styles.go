@@ -12,6 +12,11 @@ const (
 	bgDel        = "#4a2026"
 	bgAddGutter  = "#173020"
 	bgDelGutter  = "#3a191e"
+	bgSel        = "#334066"
+	bgSelAdd     = "#2b5740"
+	bgSelDel     = "#5e2f44"
+	bgSelGutter  = "#44548a"
+	bgCurGutter  = "#45475a"
 	bgMatch      = "#6b5a00"
 	bgCurMatch   = "#e0b000"
 	fgCurMatch   = "#000000"
@@ -26,10 +31,12 @@ const (
 
 type styleSet struct {
 	dim, header, headerMode, headerModeActive, bar, barKey lipgloss.Style
+	barVisual                                              lipgloss.Style
 	listFile, listDir, listSel, listSelBlur                lipgloss.Style
 	addNum, delNum                                         lipgloss.Style
 	sep, sepFocus, gap, errText, helpKey, helpText         lipgloss.Style
-	gutter                                                 [3]lipgloss.Style
+	gutter, gutterSel                                      [3]lipgloss.Style
+	gutterCur                                              lipgloss.Style
 	statusColors                                           map[byte]lipgloss.Style
 }
 
@@ -44,6 +51,7 @@ func newStyleSet() styleSet {
 		headerModeActive: lipgloss.NewStyle().Background(c("#89b4fa")).Foreground(c("#11111b")).Bold(true).Padding(0, 1),
 		bar:              lipgloss.NewStyle().Background(c(bgBar)).Foreground(c("#bac2de")),
 		barKey:           lipgloss.NewStyle().Background(c(bgBar)).Foreground(c("#89b4fa")).Bold(true),
+		barVisual:        lipgloss.NewStyle().Background(c(bgSelGutter)).Foreground(c("#ffffff")).Bold(true),
 		listFile:         lipgloss.NewStyle().Foreground(c("#cdd6f4")),
 		listDir:          lipgloss.NewStyle().Foreground(c("#89b4fa")).Bold(true),
 		listSel:          lipgloss.NewStyle().Background(c(bgSelFocus)).Foreground(c("#ffffff")).Bold(true),
@@ -68,6 +76,10 @@ func newStyleSet() styleSet {
 	s.gutter[0] = lipgloss.NewStyle().Foreground(c(fgGutter))
 	s.gutter[1] = lipgloss.NewStyle().Foreground(c(fgGutterAdd)).Background(c(bgAddGutter))
 	s.gutter[2] = lipgloss.NewStyle().Foreground(c(fgGutterDel)).Background(c(bgDelGutter))
+	for i, g := range s.gutter {
+		s.gutterSel[i] = g.Background(c(bgSelGutter)).Foreground(c("#ffffff")).Bold(true)
+	}
+	s.gutterCur = s.gutter[0].Background(c(bgCurGutter)).Foreground(c("#cdd6f4"))
 	return s
 }
 
@@ -85,7 +97,22 @@ const (
 	bgKindDel
 	bgKindMatch
 	bgKindCurMatch
+	bgKindSel
+	bgKindSelAdd
+	bgKindSelDel
 )
+
+// selBg maps a line's own background kind to its selected counterpart, so a
+// selection stays readable as an add or a removal.
+func selBg(bg int) int {
+	switch bg {
+	case bgKindAdd:
+		return bgKindSelAdd
+	case bgKindDel:
+		return bgKindSelDel
+	}
+	return bgKindSel
+}
 
 type codeStyleKey struct {
 	tok chroma.TokenType
@@ -132,6 +159,12 @@ func (c *codeStyles) get(tok chroma.TokenType, bg int) lipgloss.Style {
 			s = s.Background(lipgloss.Color(bgDel))
 		case bgKindMatch:
 			s = s.Background(lipgloss.Color(bgMatch))
+		case bgKindSel:
+			s = s.Background(lipgloss.Color(bgSel))
+		case bgKindSelAdd:
+			s = s.Background(lipgloss.Color(bgSelAdd))
+		case bgKindSelDel:
+			s = s.Background(lipgloss.Color(bgSelDel))
 		}
 	}
 	c.cache[k] = s

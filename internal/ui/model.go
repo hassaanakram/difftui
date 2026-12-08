@@ -10,6 +10,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/hassaanakram/difftui/internal/agent"
 	"github.com/hassaanakram/difftui/internal/git"
 	"github.com/hassaanakram/difftui/internal/highlight"
 )
@@ -70,6 +71,15 @@ type model struct {
 	display []dline
 	yOff    int
 	xOff    int
+	dcur    int // cursor line in the diff pane; index into display
+
+	// Line selection in the diff pane, and the comment prompt it feeds.
+	visual     bool
+	vAnchor    int // display index the visual selection started from
+	commenting bool
+	comment    textinput.Model
+	pending    *selection    // selection frozen while the prompt is open
+	target     *agent.Target // agent the pending comment goes to
 
 	focus    focus
 	width    int
@@ -97,6 +107,9 @@ func New(repo *git.Repo, cfg Config) tea.Model {
 	ti := textinput.New()
 	ti.Prompt = "/"
 	ti.CharLimit = 256
+	ci := textinput.New()
+	ci.Prompt = "comment ❯ "
+	ci.CharLimit = 1024
 	m := &model{
 		repo:      repo,
 		cfg:       cfg,
@@ -105,6 +118,7 @@ func New(repo *git.Repo, cfg Config) tea.Model {
 		cache:     map[string]*fileView{},
 		selFile:   -1,
 		input:     ti,
+		comment:   ci,
 		code:      newCodeStyles(cfg.ChromaName),
 		leftW:     0,
 	}
@@ -172,6 +186,7 @@ func (m *model) selectCursor(force bool) {
 	}
 	m.selFile = r.file
 	m.xOff = 0
+	m.visual = false
 	m.rebuildDisplay(false)
 	m.recomputeMatches()
 	m.curMatch = 0
@@ -329,6 +344,9 @@ func (m *model) rebuildDisplay(keepPos bool) {
 		}
 	}
 	m.clampY()
+	m.visual = false // display indices just changed; any selection is stale
+	m.dcur = m.yOff
+	m.clampCursorToView()
 }
 
 func (m *model) bodyHeight() int { return max(1, m.height-2) }
@@ -336,6 +354,44 @@ func (m *model) bodyHeight() int { return max(1, m.height-2) }
 func (m *model) clampY() {
 	maxY := max(0, len(m.display)-m.bodyHeight())
 	m.yOff = min(max(m.yOff, 0), maxY)
+}
+
+// moveDiff moves the diff-pane cursor, scrolling only once it would leave the
+// viewport — so holding j still scrolls, but there is always a line the
+// selection keys can act on.
+func (m *model) moveDiff(delta int) {
+	if len(m.display) == 0 {
+		return
+	}
+	m.dcur = min(max(m.dcur+delta, 0), len(m.display)-1)
+	m.scrollToCursor()
+}
+
+func (m *model) scrollToCursor() {
+	h := m.bodyHeight()
+	if m.dcur < m.yOff {
+		m.yOff = m.dcur
+	}
+	if m.dcur >= m.yOff+h {
+		m.yOff = m.dcur - h + 1
+	}
+	m.clampY()
+}
+
+// clampCursorToView pulls the cursor back into the viewport after something
+// else moved the viewport (mouse wheel, search jump, change jump). In visual
+// mode the selection end is the cursor, so it is left alone.
+func (m *model) clampCursorToView() {
+	if len(m.display) == 0 {
+		m.dcur = 0
+		return
+	}
+	if m.visual {
+		m.dcur = min(max(m.dcur, 0), len(m.display)-1)
+		return
+	}
+	h := m.bodyHeight()
+	m.dcur = min(max(m.dcur, m.yOff), min(m.yOff+h-1, len(m.display)-1))
 }
 
 func (m *model) clampList() {
@@ -471,6 +527,8 @@ func (m *model) scrollToMatch() {
 		m.yOff = line - h/3
 		m.clampY()
 	}
+	m.dcur = line
+	m.clampCursorToView()
 	// Horizontal: ensure the match column is visible.
 	fv := m.current()
 	if fv == nil {
@@ -630,4 +688,5 @@ func (m *model) jumpChange(dir int) {
 		}
 	}
 	m.clampY()
+	m.clampCursorToView()
 }

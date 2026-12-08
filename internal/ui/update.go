@@ -17,9 +17,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseMsg:
 		m.handleMouse(msg)
 		return m, nil
+	case sentMsg:
+		m.message = msg.text
+		return m, nil
 	case tea.KeyMsg:
 		if m.searching {
 			return m.updateSearch(msg)
+		}
+		if m.commenting {
+			return m.updateComment(msg)
 		}
 		// Rapidly typed keys can arrive batched as one multi-rune message.
 		if msg.Type == tea.KeyRunes && len(msg.Runes) > 1 && !msg.Paste {
@@ -30,6 +36,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.searching { // e.g. "/foo" typed fast
 					m.input.SetValue(string(msg.Runes[i:]))
 					m.input.CursorEnd()
+					break
+				}
+				if m.commenting { // the rest of the burst belongs to the prompt
+					m.comment.SetValue(string(msg.Runes[i:]))
+					m.comment.CursorEnd()
 					break
 				}
 				_, cmd = m.handleKey(k)
@@ -56,6 +67,25 @@ func (m *model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
+	return m, cmd
+}
+
+// updateComment runs the comment prompt: enter sends, esc abandons.
+func (m *model) updateComment(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.Type {
+	case tea.KeyEnter:
+		m.commenting = false
+		m.comment.Blur()
+		return m, m.sendComment(m.comment.Value())
+	case tea.KeyEsc, tea.KeyCtrlC:
+		m.commenting = false
+		m.comment.Blur()
+		m.pending, m.target = nil, nil
+		m.message = "comment cancelled"
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.comment, cmd = m.comment.Update(msg)
 	return m, cmd
 }
 
@@ -99,6 +129,10 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.nextMatch(-1)
 		return m, nil
 	case "esc":
+		if m.visual {
+			m.visual = false
+			return m, nil
+		}
 		m.clearSearch()
 		return m, nil
 	case "f":
@@ -180,6 +214,8 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			} else if key != "z" {
 				m.focus = focusDiff
 			}
+		case "y":
+			m.yankPath()
 		case "h", "left":
 			if m.cursor < len(m.rows) && !m.rows[m.cursor].isHeader() {
 				// Jump to the group header.
@@ -200,21 +236,29 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Diff pane.
 	switch key {
 	case "j", "down":
-		m.yOff++
+		m.moveDiff(1)
 	case "k", "up":
-		m.yOff--
+		m.moveDiff(-1)
 	case "ctrl+d":
-		m.yOff += half
+		m.moveDiff(half)
 	case "ctrl+u":
-		m.yOff -= half
+		m.moveDiff(-half)
 	case "pgdown", "ctrl+f", " ":
-		m.yOff += page
+		m.moveDiff(page)
 	case "pgup", "ctrl+b":
-		m.yOff -= page
+		m.moveDiff(-page)
 	case "g", "home":
-		m.yOff = 0
+		m.moveDiff(-len(m.display))
 	case "G", "end":
-		m.yOff = len(m.display)
+		m.moveDiff(len(m.display))
+	case "v", "V":
+		m.toggleVisual()
+	case "y":
+		m.yank(false)
+	case "Y":
+		m.yank(true)
+	case "C":
+		m.startComment()
 	case "l", "right":
 		m.xOff += 8
 	case "h", "left":
@@ -227,6 +271,20 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	m.clampY()
 	return m, nil
+}
+
+// toggleVisual starts a line selection at the cursor, or drops the one in
+// progress.
+func (m *model) toggleVisual() {
+	if m.visual {
+		m.visual = false
+		m.message = ""
+		return
+	}
+	if len(m.display) == 0 {
+		return
+	}
+	m.visual, m.vAnchor = true, m.dcur
 }
 
 func (m *model) setMode(mode git.Mode) {
@@ -251,6 +309,27 @@ func (m *model) refresh() {
 	}
 }
 
+// diffClick puts the diff cursor where the mouse went down, and turns a drag
+// into a visual selection — the same span the keyboard builds with v.
+func (m *model) diffClick(msg tea.MouseMsg) {
+	if msg.Action == tea.MouseActionRelease {
+		return
+	}
+	m.focus = focusDiff
+	line := m.yOff + msg.Y - 1 // the header occupies row 0
+	if line < 0 || line >= len(m.display) {
+		return
+	}
+	if msg.Action == tea.MouseActionPress {
+		m.dcur, m.vAnchor, m.visual = line, line, false
+		return
+	}
+	if line != m.vAnchor {
+		m.visual = true
+	}
+	m.dcur = line
+}
+
 func (m *model) handleMouse(msg tea.MouseMsg) {
 	lw := m.leftWidth()
 	inList := msg.X < lw
@@ -265,17 +344,18 @@ func (m *model) handleMouse(msg tea.MouseMsg) {
 		} else {
 			m.yOff += d
 			m.clampY()
+			m.clampCursorToView()
 		}
 	case tea.MouseButtonWheelLeft:
 		m.xOff = max(0, m.xOff-4)
 	case tea.MouseButtonWheelRight:
 		m.xOff += 4
 	case tea.MouseButtonLeft:
-		if msg.Action != tea.MouseActionPress {
+		if !inList {
+			m.diffClick(msg)
 			return
 		}
-		if !inList {
-			m.focus = focusDiff
+		if msg.Action != tea.MouseActionPress {
 			return
 		}
 		m.focus = focusList

@@ -93,7 +93,18 @@ func (m *model) renderStatus() string {
 		m.input.Width = m.width - 3
 		return padRight(m.input.View(), m.width)
 	}
+	if m.commenting {
+		ref := m.pendingRef()
+		// 10 for the prompt, 4 for the separator, 1 for the input's own cursor.
+		m.comment.Width = max(1, m.width-15-lipgloss.Width(ref))
+		line := m.comment.View() + styles.dim.Render("  → "+ref)
+		return padRight(truncateANSI(line, m.width), m.width)
+	}
 	left := styles.bar.Render(" ")
+	if m.visual {
+		lo, hi := m.selRange()
+		left = styles.barVisual.Render(fmt.Sprintf(" VISUAL %d ", hi-lo+1))
+	}
 	if m.selFile >= 0 && m.selFile < len(m.files) {
 		left += styles.bar.Bold(true).Render(m.files[m.selFile].Path)
 	}
@@ -124,8 +135,9 @@ func (m *model) renderStatus() string {
 		left += styles.bar.Render("  — " + m.message)
 	}
 	right := styles.barKey.Render("?") + styles.bar.Render(" help  ") +
-		styles.barKey.Render("f") + styles.bar.Render(" full/hunks  ") +
-		styles.barKey.Render("1-4") + styles.bar.Render(" mode  ") +
+		styles.barKey.Render("v") + styles.bar.Render(" select  ") +
+		styles.barKey.Render("y") + styles.bar.Render(" copy  ") +
+		styles.barKey.Render("C") + styles.bar.Render(" comment  ") +
 		styles.barKey.Render("/") + styles.bar.Render(" search ")
 	gap := m.width - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
@@ -133,6 +145,18 @@ func (m *model) renderStatus() string {
 		return left + styles.bar.Render(strings.Repeat(" ", max(0, m.width-lipgloss.Width(left))))
 	}
 	return left + styles.bar.Render(strings.Repeat(" ", gap)) + right
+}
+
+// pendingRef labels what the open comment prompt is about.
+func (m *model) pendingRef() string {
+	if m.pending == nil {
+		return ""
+	}
+	ref := m.pending.ref()
+	if m.target != nil {
+		ref += " · " + m.target.Label()
+	}
+	return ref
 }
 
 func truncateANSI(s string, w int) string {
@@ -230,6 +254,8 @@ func (m *model) renderDiff(w, h int) []string {
 			byLine[mt.line] = append(byLine[mt.line], i)
 		}
 	}
+	selLo, selHi := m.selRange()
+	showCursor := m.focus == focusDiff || m.visual
 
 	for i := 0; i < h; i++ {
 		di := m.yOff + i
@@ -250,12 +276,23 @@ func (m *model) renderDiff(w, h int) []string {
 				styles.sep.Render(strings.Repeat("─", right))
 			continue
 		}
-		out[i] = m.renderCodeLine(fv, d.idx, numW, cw, byLine[di])
+		mark := lineMark{
+			selected: m.visual && di >= selLo && di <= selHi,
+			cursor:   showCursor && di == m.dcur,
+		}
+		out[i] = m.renderCodeLine(fv, d.idx, numW, cw, byLine[di], mark)
 	}
 	return out
 }
 
-func (m *model) renderCodeLine(fv *fileView, idx, numW, cw int, matchIdx []int) string {
+// lineMark says how a diff line stands relative to the cursor and the visual
+// selection.
+type lineMark struct {
+	selected bool
+	cursor   bool
+}
+
+func (m *model) renderCodeLine(fv *fileView, idx, numW, cw int, matchIdx []int, mark lineMark) string {
 	l := fv.diff.Lines[idx]
 	kind := 0
 	bg := bgNone
@@ -265,13 +302,20 @@ func (m *model) renderCodeLine(fv *fileView, idx, numW, cw int, matchIdx []int) 
 	case git.Removed:
 		kind, bg = 2, bgKindDel
 	}
+	gutterStyle := styles.gutter[kind]
+	if mark.selected {
+		bg = selBg(bg)
+		gutterStyle = styles.gutterSel[kind]
+	} else if mark.cursor {
+		gutterStyle = styles.gutterCur
+	}
 	num := func(n int) string {
 		if n == 0 {
 			return strings.Repeat(" ", numW)
 		}
 		return fmt.Sprintf("%*d", numW, n)
 	}
-	gutter := styles.gutter[kind].Render(" " + num(l.OldNo) + " " + num(l.NewNo) + " ")
+	gutter := gutterStyle.Render(" " + num(l.OldNo) + " " + num(l.NewNo) + " ")
 
 	// Per-byte match state: 0 none, 1 match, 2 current match.
 	text := fv.texts[idx]
@@ -368,6 +412,12 @@ var helpLines = [][2]string{
 	{"4", "uncommitted changes (HEAD → working tree)"},
 	{"m", "switch to next mode (base → commits → push → uncommitted)"},
 	{"r", "refresh"},
+	{"", ""},
+	{"", "Select & share (diff pane)"},
+	{"v", "start / drop a line selection (or drag with the mouse)"},
+	{"y", "copy the selection as plain text (file path, in the list)"},
+	{"Y", "copy it as a diff block with its file:line reference"},
+	{"C", "comment on it and send that to this session's agent"},
 	{"", ""},
 	{"", "Search"},
 	{"/", "search (smart-case, literal)"},
